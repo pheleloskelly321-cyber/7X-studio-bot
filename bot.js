@@ -10,11 +10,11 @@ import {
 } from "@whiskeysockets/baileys";
 
 const {
-  PAIRING_PHONE = "", // egz: 50930000000 (san + ni espas)
+  PAIRING_PHONE = "",
   AUTH_DIR = "./auth_7x",
-  PING_URL = "", // egz: https://premye-seve-ou.onrender.com/health
+  PING_URL = "",
   PING_INTERVAL_MS = "60000",
-  RELAY_WEBHOOK_URL = "", // opsyonèl: https://premye-seve-ou.onrender.com/api/auth/whatsapp-incoming
+  RELAY_WEBHOOK_URL = "",
   BOT_SHARED_SECRET = "",
   FIREBASE_PROJECT_ID = "",
   FIREBASE_DATABASE_URL = "",
@@ -22,7 +22,6 @@ const {
   FIREBASE_PRIVATE_KEY = "",
 } = process.env;
 
-// 1. Koneksyon Firebase RTDB
 if (!admin.apps.length && FIREBASE_DATABASE_URL) {
   admin.initializeApp({
     credential: admin.credential.cert({
@@ -35,9 +34,10 @@ if (!admin.apps.length && FIREBASE_DATABASE_URL) {
 }
 const db = admin.apps.length ? admin.database() : null;
 
-// 2. Keep-alive ping chak 1 minit
+let pingStarted = false;
 function startKeepAlive() {
-  if (!PING_URL) return;
+  if (pingStarted || !PING_URL) return;
+  pingStarted = true;
   const ms = Number(PING_INTERVAL_MS) || 60_000;
   setInterval(async () => {
     const controller = new AbortController();
@@ -193,88 +193,116 @@ async function handleMenuCommand(fromPhone, text) {
   return null;
 }
 
+let isStarting = false;
+let pairingRequested = false;
+
 async function startBot() {
-  startKeepAlive();
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  if (isStarting) return;
+  isStarting = true;
 
-  const sock = makeWASocket({
-    version,
-    auth: state,
-    logger: pino({ level: "silent" }),
-    printQRInTerminal: false,
-  });
+  try {
+    startKeepAlive();
+    const authDir = (AUTH_DIR || "").trim() || "./auth_7x";
+    const { state, saveCreds } = await useMultiFileAuthState(authDir);
+    const { version } = await fetchLatestBaileysVersion();
 
-  if (!sock.authState.creds.registered) {
-    const phone = normalizeDigits(PAIRING_PHONE) || normalizeDigits(await askPhone("Mete nimewo WhatsApp (eg 50930000000): "));
-    setTimeout(async () => {
-      try {
-        const code = await sock.requestPairingCode(phone);
-        console.log(`\n[PAIRING CODE] Antre kòd sa a sou WhatsApp -> Linked Devices: ${code}\n`);
-      } catch (e) {
-        console.error("[PAIRING ERR]", e.message);
-      }
-    }, 2000);
-  }
+    const sock = makeWASocket({
+      version,
+      auth: state,
+      logger: pino({ level: "silent" }),
+      browser: ["Ubuntu", "Chrome", "22.04.4"],
+    });
 
-  sock.ev.on("creds.update", saveCreds);
+    const phone =
+      normalizeDigits(PAIRING_PHONE) ||
+      (process.stdin.isTTY
+        ? normalizeDigits(await askPhone("Mete nimewo WhatsApp (eg 50930000000): "))
+        : "");
 
-  sock.ev.on("connection.update", ({ connection, lastDisconnect }) => {
-    if (connection === "open") {
-      console.log("[7X BOT] Konekte sou WhatsApp ✅");
-    }
-    if (connection === "close") {
-      const code = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = code !== DisconnectReason.loggedOut;
-      console.log("[7X BOT] Dekonekte, rekonekte:", shouldReconnect);
-      if (shouldReconnect) startBot();
-    }
-  });
+    sock.ev.on("creds.update", saveCreds);
 
-  sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== "notify") return;
-    for (const msg of messages) {
-      if (!msg.message || msg.key.fromMe) continue;
-      const jid = msg.key.remoteJid;
-      if (!jid || jid.endsWith("@g.us")) continue;
-
-      const text =
-        msg.message.conversation ||
-        msg.message.extendedTextMessage?.text ||
-        "";
-      if (!text.trim()) continue;
-
-      const fromPhone = `+${normalizeDigits(jid)}`;
-      let reply = await verifyCodeInFirebase(fromPhone, text);
-
-      if (!reply && RELAY_WEBHOOK_URL) {
-        try {
-          const r = await fetch(RELAY_WEBHOOK_URL, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              ...(BOT_SHARED_SECRET ? { "x-bot-secret": BOT_SHARED_SECRET } : {}),
-            },
-            body: JSON.stringify({ from_phone: fromPhone, text }),
-          });
-          if (r.ok) {
-            const data = await r.json();
-            reply = data?.reply_message || null;
+    sock.ev.on("connection.update", async ({ connection, lastDisconnect }) => {
+      if (connection === "connecting" && !sock.authState.creds.registered && !pairingRequested) {
+        if (!phone) {
+          console.error("[PAIRING ERR] PAIRING_PHONE manke.");
+          return;
+        }
+        pairingRequested = true;
+        setTimeout(async () => {
+          try {
+            const code = await sock.requestPairingCode(phone);
+            console.log(`\n[PAIRING CODE] Antre kòd sa a sou WhatsApp -> Linked Devices: ${code}\n`);
+          } catch (e) {
+            pairingRequested = false;
+            console.error("[PAIRING ERR]", e.message);
           }
-        } catch (e) {
-          console.warn("[RELAY ERR]", e.message);
+        }, 3000);
+      }
+
+      if (connection === "open") {
+        pairingRequested = false;
+        console.log("[7X BOT] Konekte sou WhatsApp ✅");
+      }
+
+      if (connection === "close") {
+        pairingRequested = false;
+        const code = lastDisconnect?.error?.output?.statusCode;
+        const shouldReconnect = code !== DisconnectReason.loggedOut;
+        console.log("[7X BOT] Dekonekte, rekonekte:", shouldReconnect, "code:", code);
+        isStarting = false;
+        if (shouldReconnect) {
+          setTimeout(() => startBot(), 3000);
         }
       }
+    });
 
-      if (!reply) {
-        reply = await handleMenuCommand(fromPhone, text);
-      }
+    sock.ev.on("messages.upsert", async ({ messages, type }) => {
+      if (type !== "notify") return;
+      for (const msg of messages) {
+        if (!msg.message || msg.key.fromMe) continue;
+        const jid = msg.key.remoteJid;
+        if (!jid || jid.endsWith("@g.us")) continue;
 
-      if (reply) {
-        await sock.sendMessage(jid, { text: reply });
+        const text =
+          msg.message.conversation ||
+          msg.message.extendedTextMessage?.text ||
+          "";
+        if (!text.trim()) continue;
+
+        const fromPhone = `+${normalizeDigits(jid)}`;
+        let reply = await verifyCodeInFirebase(fromPhone, text);
+
+        if (!reply && RELAY_WEBHOOK_URL) {
+          try {
+            const r = await fetch(RELAY_WEBHOOK_URL, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                ...(BOT_SHARED_SECRET ? { "x-bot-secret": BOT_SHARED_SECRET } : {}),
+              },
+              body: JSON.stringify({ from_phone: fromPhone, text }),
+            });
+            if (r.ok) {
+              const data = await r.json();
+              reply = data?.reply_message || null;
+            }
+          } catch (e) {
+            console.warn("[RELAY ERR]", e.message);
+          }
+        }
+
+        if (!reply) {
+          reply = await handleMenuCommand(fromPhone, text);
+        }
+
+        if (reply) {
+          await sock.sendMessage(jid, { text: reply });
+        }
       }
-    }
-  });
+    });
+  } finally {
+    isStarting = false;
+  }
 }
 
 startBot();
